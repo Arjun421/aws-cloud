@@ -4,62 +4,90 @@ import json
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request, urlopen
+import boto3
+
+s3 = boto3.client("s3")
+dynamodb = boto3.resource("dynamodb")
+orders_table = dynamodb.Table("orders")
+sqs = boto3.client("sqs")
+kinesis = boto3.client("kinesis")
+ssm = boto3.client("ssm")
 
 
 def archive_size_handler(event, context):
     """Total the sizes of the archive keys in an order manifest."""
-    import boto3
-
-    s3 = boto3.client("s3")
+    import concurrent.futures
     bucket = event["bucket"]
-    total_bytes = 0
-    for key in event["archive_keys"]:
-        metadata = s3.head_object(Bucket=bucket, Key=key)
-        total_bytes += metadata["ContentLength"]
-    return {"archive_bytes": total_bytes}
+    archive_keys = event["archive_keys"]
+
+    def head_single(key):
+        return s3.head_object(Bucket=bucket, Key=key)["ContentLength"]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
+        sizes = list(executor.map(head_single, archive_keys))
+    return {"archive_bytes": sum(sizes)}
 
 
 def order_lookup_handler(event, context):
     """Load the order records requested by the packing station."""
-    import boto3
-
-    table = boto3.resource("dynamodb").Table("orders")
-    orders = []
-    for order_id in event["order_ids"]:
-        response = table.get_item(Key={"id": order_id})
-        if "Item" in response:
-            orders.append(response["Item"])
-    return orders
+    order_ids = event["order_ids"]
+    found = {}
+    for start in range(0, len(order_ids), 100):
+        request = {"orders": {"Keys": [{"id": i} for i in order_ids[start:start + 100]]}}
+        while request:
+            resp = dynamodb.batch_get_item(RequestItems=request)
+            for item in resp["Responses"].get("orders", []):
+                found[item["id"]] = item
+            request = resp.get("UnprocessedKeys")
+    return [found[i] for i in order_ids if i in found]
 
 
 def dispatch_handler(event, context):
     """Queue an order notification for each delivery."""
-    import boto3
-
-    queue = boto3.client("sqs")
-    for delivery in event["deliveries"]:
-        queue.send_message(QueueUrl=event["queue_url"], MessageBody=json.dumps(delivery))
+    deliveries = event["deliveries"]
+    queue_url = event["queue_url"]
+    for start in range(0, len(deliveries), 10):
+        batch = deliveries[start:start + 10]
+        entries = [{"Id": str(i), "MessageBody": json.dumps(delivery)} for i, delivery in enumerate(batch)]
+        response = sqs.send_message_batch(QueueUrl=queue_url, Entries=entries)
+        failed_entries = []
+        for failed in response.get("Failed", []):
+            idx = int(failed["Id"])
+            single_delivery = batch[idx]
+            failed_entries.append({"Id": str(idx), "MessageBody": json.dumps(single_delivery)})
+        if failed_entries:
+            sqs.send_message_batch(QueueUrl=queue_url, Entries=failed_entries)
 
 
 def stock_events_handler(event, context):
     """Publish stock movements to the inventory stream."""
-    import boto3
-
-    stream = boto3.client("kinesis")
-    for movement in event["movements"]:
-        stream.put_record(StreamName="inventory", PartitionKey=movement["sku"],
-                          Data=json.dumps(movement).encode("utf-8"))
+    movements = event["movements"]
+    for start in range(0, len(movements), 500):
+        batch = movements[start:start + 500]
+        records = [{
+            "Data": json.dumps(movement).encode("utf-8"),
+            "PartitionKey": movement["sku"]
+        } for movement in batch]
+        response = kinesis.put_records(StreamName="inventory", Records=records)
+        if response.get("FailedRecordCount", 0) > 0:
+            failed_records = []
+            for record, result in zip(records, response["Records"]):
+                if "ErrorCode" in result:
+                    failed_records.append(record)
+            if failed_records:
+                for sub_start in range(0, len(failed_records), 500):
+                    kinesis.put_records(StreamName="inventory", Records=failed_records[sub_start:sub_start + 500])
 
 
 def store_settings_handler(event, context):
     """Read the configuration parameters used by one store."""
-    import boto3
-
-    ssm = boto3.client("ssm")
+    parameter_names = event["parameter_names"]
     settings = {}
-    for name in event["parameter_names"]:
-        response = ssm.get_parameter(Name=name)
-        settings[name] = response["Parameter"]["Value"]
+    for start in range(0, len(parameter_names), 10):
+        batch = parameter_names[start:start + 10]
+        response = ssm.get_parameters(Names=batch, WithDecryption=True)
+        for param in response.get("Parameters", []):
+            settings[param["Name"]] = param["Value"]
     return settings
 
 
